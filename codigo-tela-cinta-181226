@@ -1,0 +1,969 @@
+//Código leitura de cinta cardiaca BLE + exibição de dados na tela integrada - placa esp wroom 32de Ideapad
+
+
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7789.h>
+#include <NimBLEDevice.h>
+#include <string.h>
+
+// =====================================================
+// 1. CONFIGURACAO DO DISPLAY ST7789
+// =====================================================
+
+#define LCD_MOSI 23
+#define LCD_SCLK 18
+#define LCD_CS   15
+#define LCD_DC    2
+#define LCD_RST   4
+#define LCD_BLK  32
+
+Adafruit_ST7789 tft = Adafruit_ST7789(
+  LCD_CS, LCD_DC, LCD_RST
+);
+
+#define COR_INTERFACE ST77XX_YELLOW
+
+// Centros das duas colunas
+const int CENTRO_PRINCIPAL = 90;
+const int CENTRO_BATERIA = 235;
+
+// =====================================================
+// 2. CONFIGURACAO BLE
+// =====================================================
+
+static NimBLEUUID HR_SERVICE_UUID("180D");
+static NimBLEUUID HR_MEASUREMENT_UUID("2A37");
+
+static NimBLEUUID BATTERY_SERVICE_UUID("180F");
+static NimBLEUUID BATTERY_LEVEL_UUID("2A19");
+
+const uint32_t TEMPO_SCAN = 10000;
+const uint32_t INTERVALO_RECONEXAO = 5000;
+const uint32_t INTERVALO_BATERIA = 60000;
+
+NimBLEClient* cliente = nullptr;
+
+NimBLERemoteCharacteristic* caracteristicaHR = nullptr;
+NimBLERemoteCharacteristic* caracteristicaBateria = nullptr;
+
+// =====================================================
+// 3. VARIAVEIS DOS DADOS
+// =====================================================
+
+portMUX_TYPE muxDados = portMUX_INITIALIZER_UNLOCKED;
+
+bool bleConectado = false;
+bool notificacoesAtivas = false;
+bool procurandoCinta = false;
+
+uint16_t bpmAtual = 0;
+
+float ultimoRR = 0.0;
+float mediaRR = 0.0;
+
+uint32_t totalRR = 0;
+
+// Bateria: -1 significa ainda nao consultada
+int bateriaAtual = -1;
+
+const uint8_t TAM_JANELA_RR = 10;
+
+float janelaRR[TAM_JANELA_RR];
+
+uint8_t indiceJanela = 0;
+uint8_t quantidadeJanela = 0;
+
+uint32_t proximaTentativa = 0;
+uint32_t proximaLeituraBateria = 0;
+
+// =====================================================
+// 4. FUNCAO PARA CENTRALIZAR TEXTOS
+// =====================================================
+
+void imprimirCentralizado(
+  const char* texto,
+  int centro,
+  int y,
+  uint8_t tamanho
+) {
+  tft.setTextSize(tamanho);
+
+  int largura = strlen(texto) * 6 * tamanho;
+  int x = centro - largura / 2;
+
+  tft.setCursor(x, y);
+  tft.print(texto);
+}
+
+// =====================================================
+// 5. DESENHO DA TELA
+// =====================================================
+
+void desenharTelaInicial() {
+
+  tft.fillScreen(ST77XX_BLACK);
+
+  // Titulo
+  tft.setTextColor(COR_INTERFACE);
+  tft.setTextSize(1);
+
+  imprimirCentralizado(
+    "MONITOR CARDIACO",
+    160, 5, 1
+  );
+
+  // Status
+  imprimirCentralizado(
+    "BUSCANDO",
+    160, 20, 1
+  );
+
+  tft.drawFastHLine(
+    8, 34, 304, COR_INTERFACE
+  );
+
+  // Divisao entre colunas
+  tft.drawFastVLine(
+    165, 43, 112, COR_INTERFACE
+  );
+
+  // -------------------------------
+  // COLUNA PRINCIPAL
+  // -------------------------------
+
+  imprimirCentralizado(
+    "BPM",
+    CENTRO_PRINCIPAL, 40, 1
+  );
+
+  imprimirCentralizado(
+    "ULTIMO RR",
+    CENTRO_PRINCIPAL, 83, 1
+  );
+
+  imprimirCentralizado(
+    "MEDIA RR",
+    CENTRO_PRINCIPAL, 120, 1
+  );
+
+  // -------------------------------
+  // COLUNA DA BATERIA
+  // -------------------------------
+
+  imprimirCentralizado(
+    "BATERIA",
+    CENTRO_BATERIA, 65, 1
+  );
+
+  imprimirCentralizado(
+    "--%",
+    CENTRO_BATERIA, 85, 2
+  );
+
+  // Contador
+  tft.drawFastHLine(
+    8, 151, 304, COR_INTERFACE
+  );
+
+  imprimirCentralizado(
+    "RR RECEBIDOS: 0",
+    160, 157, 1
+  );
+}
+
+// =====================================================
+// 6. ATUALIZAR STATUS
+// =====================================================
+
+void atualizarStatusTela(
+  bool conectado,
+  bool procurando
+) {
+
+  tft.fillRect(
+    95, 19, 130, 12, ST77XX_BLACK
+  );
+
+  tft.setTextColor(COR_INTERFACE);
+
+  if (conectado) {
+
+    imprimirCentralizado(
+      "CONECTADO", 160, 20, 1
+    );
+
+  } else if (procurando) {
+
+    imprimirCentralizado(
+      "BUSCANDO", 160, 20, 1
+    );
+
+  } else {
+
+    imprimirCentralizado(
+      "SEM SINAL", 160, 20, 1
+    );
+  }
+}
+
+// =====================================================
+// 7. ATUALIZAR VALORES NA TELA
+// =====================================================
+
+void atualizarValoresTela(
+  uint16_t bpm,
+  float rr,
+  float media,
+  uint32_t total,
+  int bateria
+) {
+
+  char texto[24];
+
+  tft.setTextColor(COR_INTERFACE);
+
+  // -------------------------------
+  // BPM
+  // -------------------------------
+
+  tft.fillRect(
+    15, 53, 150, 29, ST77XX_BLACK
+  );
+
+  if (bpm > 0) {
+
+    snprintf(
+      texto, sizeof(texto), "%u", bpm
+    );
+
+  } else {
+
+    strcpy(texto, "---");
+  }
+
+  imprimirCentralizado(
+    texto, CENTRO_PRINCIPAL, 53, 3
+  );
+
+  // -------------------------------
+  // ULTIMO RR
+  // -------------------------------
+
+  tft.fillRect(
+    15, 95, 150, 20, ST77XX_BLACK
+  );
+
+  if (rr > 0) {
+
+    snprintf(
+      texto, sizeof(texto), "%.1f", rr
+    );
+
+  } else {
+
+    strcpy(texto, "---");
+  }
+
+  imprimirCentralizado(
+    texto, CENTRO_PRINCIPAL, 96, 2
+  );
+
+  // -------------------------------
+  // MEDIA RR
+  // -------------------------------
+
+  tft.fillRect(
+    15, 132, 150, 18, ST77XX_BLACK
+  );
+
+  if (media > 0) {
+
+    snprintf(
+      texto, sizeof(texto), "%.1f", media
+    );
+
+  } else {
+
+    strcpy(texto, "---");
+  }
+
+  imprimirCentralizado(
+    texto, CENTRO_PRINCIPAL, 132, 2
+  );
+
+  // -------------------------------
+  // BATERIA
+  // -------------------------------
+
+  tft.fillRect(
+    175, 83, 120, 30, ST77XX_BLACK
+  );
+
+  if (bateria >= 0 && bateria <= 100) {
+
+    snprintf(
+      texto, sizeof(texto), "%d%%", bateria
+    );
+
+  } else {
+
+    strcpy(texto, "--%");
+  }
+
+  imprimirCentralizado(
+    texto, CENTRO_BATERIA, 85, 2
+  );
+
+  // -------------------------------
+  // CONTADOR RR
+  // -------------------------------
+
+  tft.fillRect(
+    105, 154, 110, 13, ST77XX_BLACK
+  );
+
+  snprintf(
+    texto, sizeof(texto),
+    "RR RECEBIDOS: %lu",
+    (unsigned long)total
+  );
+
+  imprimirCentralizado(
+    texto, 160, 157, 1
+  );
+}
+
+// =====================================================
+// 8. CALLBACKS DO CLIENTE BLE
+// =====================================================
+
+class CallbacksCliente : public NimBLEClientCallbacks {
+
+  void onConnect(NimBLEClient* pClient) override {
+
+    portENTER_CRITICAL(&muxDados);
+
+    bleConectado = true;
+    procurandoCinta = false;
+
+    portEXIT_CRITICAL(&muxDados);
+
+    Serial.println();
+    Serial.println("CONEXAO BLE ESTABELECIDA!");
+  }
+
+  void onConnectFail(
+    NimBLEClient* pClient,
+    int reason
+  ) override {
+
+    Serial.print("Falha na conexao. Codigo: ");
+    Serial.println(reason);
+  }
+
+  void onDisconnect(
+    NimBLEClient* pClient,
+    int reason
+  ) override {
+
+    portENTER_CRITICAL(&muxDados);
+
+    bleConectado = false;
+    notificacoesAtivas = false;
+
+    portEXIT_CRITICAL(&muxDados);
+
+    caracteristicaHR = nullptr;
+    caracteristicaBateria = nullptr;
+
+    Serial.println();
+    Serial.println("CINTA DESCONECTADA.");
+
+    Serial.print("Motivo: ");
+    Serial.println(reason);
+
+    Serial.println(
+      "Reconexao sera tentada automaticamente."
+    );
+  }
+};
+
+CallbacksCliente callbacks;
+
+// =====================================================
+// 9. RECEBIMENTO DOS DADOS CARDIACOS
+// =====================================================
+
+void receberDadosCardiacos(
+  NimBLERemoteCharacteristic* caracteristica,
+  uint8_t* dados,
+  size_t tamanho,
+  bool isNotify
+) {
+
+  if (tamanho < 2) {
+    return;
+  }
+
+  uint8_t flags = dados[0];
+
+  size_t posicao = 1;
+
+  uint16_t bpm = 0;
+
+  // BPM em 8 ou 16 bits
+  if (flags & 0x01) {
+
+    if (tamanho < 3) {
+      return;
+    }
+
+    bpm =
+      (uint16_t)dados[posicao] |
+      ((uint16_t)dados[posicao + 1] << 8);
+
+    posicao += 2;
+
+  } else {
+
+    bpm = dados[posicao];
+    posicao++;
+  }
+
+  // Energia expendida
+  if (flags & 0x08) {
+
+    if (tamanho < posicao + 2) {
+      return;
+    }
+
+    posicao += 2;
+  }
+
+  // Intervalos RR
+  float novosRR[TAM_JANELA_RR];
+
+  uint8_t quantidadeNovosRR = 0;
+
+  if (flags & 0x10) {
+
+    while (posicao + 1 < tamanho) {
+
+      uint16_t valorOriginal =
+        (uint16_t)dados[posicao] |
+        ((uint16_t)dados[posicao + 1] << 8);
+
+      float rr =
+        valorOriginal * 1000.0 / 1024.0;
+
+      if (quantidadeNovosRR < TAM_JANELA_RR) {
+
+        novosRR[quantidadeNovosRR] = rr;
+        quantidadeNovosRR++;
+      }
+
+      posicao += 2;
+    }
+  }
+
+  // Atualizacao protegida
+  portENTER_CRITICAL(&muxDados);
+
+  bpmAtual = bpm;
+
+  for (
+    uint8_t i = 0;
+    i < quantidadeNovosRR;
+    i++
+  ) {
+
+    ultimoRR = novosRR[i];
+
+    janelaRR[indiceJanela] = novosRR[i];
+
+    indiceJanela =
+      (indiceJanela + 1) % TAM_JANELA_RR;
+
+    if (quantidadeJanela < TAM_JANELA_RR) {
+      quantidadeJanela++;
+    }
+
+    totalRR++;
+  }
+
+  // Media dos ultimos intervalos
+  if (quantidadeJanela > 0) {
+
+    float soma = 0;
+
+    for (
+      uint8_t i = 0;
+      i < quantidadeJanela;
+      i++
+    ) {
+
+      soma += janelaRR[i];
+    }
+
+    mediaRR = soma / quantidadeJanela;
+  }
+
+  portEXIT_CRITICAL(&muxDados);
+
+  // Monitor serial
+  Serial.println();
+  Serial.println("------------------------------");
+
+  Serial.print("FREQUENCIA CARDIACA: ");
+  Serial.print(bpm);
+  Serial.println(" BPM");
+
+  for (
+    uint8_t i = 0;
+    i < quantidadeNovosRR;
+    i++
+  ) {
+
+    Serial.print("RR: ");
+    Serial.print(novosRR[i], 2);
+    Serial.println(" ms");
+  }
+}
+
+// =====================================================
+// 10. CONFIGURAR LEITURA CARDIACA
+// =====================================================
+
+bool configurarLeituraCardiaca() {
+
+  Serial.println("Procurando servico 180D...");
+
+  NimBLERemoteService* servico =
+    cliente->getService(HR_SERVICE_UUID);
+
+  if (servico == nullptr) {
+
+    Serial.println(
+      "Servico cardiaco nao encontrado."
+    );
+
+    return false;
+  }
+
+  caracteristicaHR =
+    servico->getCharacteristic(HR_MEASUREMENT_UUID);
+
+  if (caracteristicaHR == nullptr) {
+
+    Serial.println(
+      "Caracteristica 2A37 nao encontrada."
+    );
+
+    return false;
+  }
+
+  if (!caracteristicaHR->canNotify()) {
+
+    Serial.println(
+      "Caracteristica sem suporte a notificacoes."
+    );
+
+    return false;
+  }
+
+  Serial.println("Ativando notificacoes cardiacas...");
+
+  bool sucesso = caracteristicaHR->subscribe(
+    true,
+    receberDadosCardiacos
+  );
+
+  if (!sucesso) {
+
+    Serial.println(
+      "Falha na inscricao das notificacoes."
+    );
+
+    caracteristicaHR = nullptr;
+
+    return false;
+  }
+
+  portENTER_CRITICAL(&muxDados);
+
+  notificacoesAtivas = true;
+
+  portEXIT_CRITICAL(&muxDados);
+
+  Serial.println("Notificacoes cardiacas ativadas!");
+
+  return true;
+}
+
+// =====================================================
+// 11. CONSULTAR BATERIA DA POLAR H10
+// =====================================================
+
+bool consultarBateria() {
+
+  if (
+    cliente == nullptr ||
+    !cliente->isConnected()
+  ) {
+
+    return false;
+  }
+
+  Serial.println();
+  Serial.println("Consultando bateria da Polar H10...");
+
+  NimBLERemoteService* servicoBateria =
+    cliente->getService(BATTERY_SERVICE_UUID);
+
+  if (servicoBateria == nullptr) {
+
+    Serial.println(
+      "Servico de bateria 180F nao encontrado."
+    );
+
+    return false;
+  }
+
+  caracteristicaBateria =
+    servicoBateria->getCharacteristic(
+      BATTERY_LEVEL_UUID
+    );
+
+  if (caracteristicaBateria == nullptr) {
+
+    Serial.println(
+      "Caracteristica de bateria 2A19 nao encontrada."
+    );
+
+    return false;
+  }
+
+  if (!caracteristicaBateria->canRead()) {
+
+    Serial.println(
+      "Caracteristica de bateria sem suporte a leitura."
+    );
+
+    return false;
+  }
+
+  // Leitura do valor da bateria
+  NimBLEAttValue valor =
+    caracteristicaBateria->readValue();
+
+  if (valor.size() < 1) {
+
+    Serial.println(
+      "Resposta de bateria vazia."
+    );
+
+    return false;
+  }
+
+  int percentual =
+    (uint8_t)valor[0];
+
+  if (percentual > 100) {
+
+    Serial.println(
+      "Valor de bateria invalido."
+    );
+
+    return false;
+  }
+
+  portENTER_CRITICAL(&muxDados);
+
+  bateriaAtual = percentual;
+
+  portEXIT_CRITICAL(&muxDados);
+
+  Serial.print("BATERIA POLAR H10: ");
+  Serial.print(percentual);
+  Serial.println("%");
+
+  return true;
+}
+
+// =====================================================
+// 12. PROCURAR E CONECTAR A POLAR H10
+// =====================================================
+
+bool conectarCinta() {
+
+  portENTER_CRITICAL(&muxDados);
+
+  procurandoCinta = true;
+
+  portEXIT_CRITICAL(&muxDados);
+
+  atualizarStatusTela(false, true);
+
+  NimBLEScan* scanner =
+    NimBLEDevice::getScan();
+
+  scanner->setActiveScan(true);
+  scanner->setInterval(100);
+  scanner->setWindow(100);
+
+  Serial.println();
+  Serial.println("Procurando Polar H10...");
+
+  NimBLEScanResults resultados =
+    scanner->getResults(TEMPO_SCAN, false);
+
+  const NimBLEAdvertisedDevice* dispositivo =
+    nullptr;
+
+  for (
+    int i = 0;
+    i < resultados.getCount();
+    i++
+  ) {
+
+    const NimBLEAdvertisedDevice* atual =
+      resultados.getDevice(i);
+
+    if (
+      atual != nullptr &&
+      atual->isAdvertisingService(HR_SERVICE_UUID)
+    ) {
+
+      dispositivo = atual;
+
+      Serial.println("Polar H10 encontrada!");
+
+      Serial.print("RSSI: ");
+      Serial.println(atual->getRSSI());
+
+      break;
+    }
+  }
+
+  if (dispositivo == nullptr) {
+
+    Serial.println("Cinta nao encontrada.");
+
+    scanner->clearResults();
+
+    portENTER_CRITICAL(&muxDados);
+
+    procurandoCinta = false;
+
+    portEXIT_CRITICAL(&muxDados);
+
+    atualizarStatusTela(false, false);
+
+    return false;
+  }
+
+  Serial.println("Tentando estabelecer conexao...");
+
+  bool sucesso = cliente->connect(
+    dispositivo,
+    true,
+    false,
+    false
+  );
+
+  scanner->clearResults();
+
+  if (!sucesso) {
+
+    Serial.println("Falha ao conectar.");
+
+    portENTER_CRITICAL(&muxDados);
+
+    bleConectado = false;
+    procurandoCinta = false;
+
+    portEXIT_CRITICAL(&muxDados);
+
+    atualizarStatusTela(false, false);
+
+    return false;
+  }
+
+  portENTER_CRITICAL(&muxDados);
+
+  bleConectado = true;
+  procurandoCinta = false;
+
+  // A bateria sera consultada novamente
+  bateriaAtual = -1;
+
+  portEXIT_CRITICAL(&muxDados);
+
+  if (!configurarLeituraCardiaca()) {
+
+    Serial.println(
+      "Falha ao configurar leitura cardiaca."
+    );
+
+    cliente->disconnect();
+
+    atualizarStatusTela(false, false);
+
+    return false;
+  }
+
+  atualizarStatusTela(true, false);
+
+  // Primeira consulta da bateria
+  consultarBateria();
+
+  proximaLeituraBateria =
+    millis() + INTERVALO_BATERIA;
+
+  Serial.println();
+  Serial.println("MONITOR CARDIACO PRONTO!");
+
+  return true;
+}
+
+// =====================================================
+// 13. SETUP
+// =====================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(1000);
+
+  // Display
+  pinMode(LCD_BLK, OUTPUT);
+
+  digitalWrite(LCD_BLK, HIGH);
+
+  tft.init(170, 320);
+
+  tft.setRotation(1);
+
+  desenharTelaInicial();
+
+  Serial.println();
+  Serial.println("MONITOR CARDIACO ESP32");
+  Serial.println("POLAR H10 + ST7789");
+
+  // Inicializacao BLE
+  NimBLEDevice::init("ESP32_MONITOR");
+
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+
+  cliente = NimBLEDevice::createClient();
+
+  cliente->setClientCallbacks(
+    &callbacks,
+    false
+  );
+
+  cliente->setConnectRetries(7);
+
+  // Primeira tentativa de conexao
+  if (!conectarCinta()) {
+
+    proximaTentativa =
+      millis() + INTERVALO_RECONEXAO;
+  }
+}
+
+// =====================================================
+// 14. LOOP PRINCIPAL
+// =====================================================
+
+void loop() {
+
+  static uint32_t ultimaAtualizacaoTela = 0;
+
+  bool conectado;
+  bool procurando;
+
+  uint16_t bpm;
+  float rr;
+  float media;
+  uint32_t total;
+  int bateria;
+
+  // Copiar dados compartilhados
+  portENTER_CRITICAL(&muxDados);
+
+  conectado = bleConectado;
+  procurando = procurandoCinta;
+
+  bpm = bpmAtual;
+  rr = ultimoRR;
+  media = mediaRR;
+  total = totalRR;
+  bateria = bateriaAtual;
+
+  portEXIT_CRITICAL(&muxDados);
+
+  // Atualizacao da tela
+  if (
+    millis() - ultimaAtualizacaoTela >= 300
+  ) {
+
+    ultimaAtualizacaoTela = millis();
+
+    atualizarStatusTela(
+      conectado,
+      procurando
+    );
+
+    atualizarValoresTela(
+      bpm,
+      rr,
+      media,
+      total,
+      bateria
+    );
+  }
+
+  // Consultar bateria periodicamente
+  if (
+    cliente->isConnected() &&
+    millis() >= proximaLeituraBateria
+  ) {
+
+    consultarBateria();
+
+    proximaLeituraBateria =
+      millis() + INTERVALO_BATERIA;
+  }
+
+  // Reconexao automatica
+  if (!cliente->isConnected()) {
+
+    if (millis() >= proximaTentativa) {
+
+      Serial.println();
+      Serial.println(
+        "Iniciando reconexao automatica..."
+      );
+
+      bool sucesso = conectarCinta();
+
+      if (!sucesso) {
+
+        proximaTentativa =
+          millis() + INTERVALO_RECONEXAO;
+
+        Serial.println(
+          "Nova tentativa em 5 segundos."
+        );
+      }
+    }
+  }
+
+  delay(20);
+}
+
